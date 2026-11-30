@@ -105,6 +105,7 @@ class StoyScraper:
                 or any(not size for size in expected_sizes) or len(set(expected_sizes)) != len(expected_sizes)):
             raise SourcePayloadError("Missing or duplicate STOY variant sizes")
         for slug, store in inventory["stores"].items():
+            store["sizes"] = self._match_drawer_sizes(store["sizes"], expected_sizes)
             if set(store["sizes"]) != set(expected_sizes):
                 raise SourcePayloadError(
                     f"Incomplete STOY inventory sizes for {slug}: "
@@ -195,6 +196,27 @@ class StoyScraper:
         label = cls._text(value)
         # Verified on Cow Dancer: Shopify says XTRA LARGE, the store drawer XL.
         return "XL" if label == "XTRA LARGE" else label
+
+    @staticmethod
+    def _match_drawer_sizes(drawer: dict[str, Any], expected: list[str]) -> dict[str, Any]:
+        """Key the store drawer by Shopify's size labels when it shortens them.
+
+        Verified November 2026: Shopify says `46/S` or `S/S - REGULAR`, the
+        drawer says `S`. A drawer label maps to a Shopify label only when it
+        is one of that label's slash-separated parts (after the ` - FIT`
+        suffix) and the match is one-to-one; anything else is left as is so
+        the completeness check still rejects it.
+        """
+        if set(drawer) == set(expected):
+            return drawer
+        def parts(label: str) -> set[str]:
+            return {part.strip() for part in label.split(" - ", 1)[0].split("/") if part.strip()}
+        matches = {label: [size for size in expected if label in parts(size)] for label in drawer}
+        targets = [found[0] for found in matches.values() if len(found) == 1]
+        if (len(targets) != len(drawer) or len(set(targets)) != len(targets)
+                or set(targets) != set(expected)):
+            return drawer
+        return {matches[label][0]: state for label, state in drawer.items()}
 
     @classmethod
     def _page_data(cls, html: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:

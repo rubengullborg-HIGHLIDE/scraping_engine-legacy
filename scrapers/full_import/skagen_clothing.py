@@ -267,7 +267,17 @@ class SkagenClothingScraper:
             store["stock_known"] = True
             store["total_stock"] = 0
 
+        never_stocked = cls._never_stocked_variants(inventories, variants)
+        for variant_id in never_stocked:
+            size = size_by_variant[variant_id]
+            by_variant[variant_id] = {slug: {"available": False, "stock": 0} for slug in TRACKED_STORES}
+            for store in stores.values():
+                store["sizes"][size] = {"available": False, "stock": 0}
+            raw.append({"variant_id": variant_id, "inventory_levels": None, "never_stocked": True})
+
         for item in inventories:
+            if isinstance(item, dict) and "inventory" in item and item["inventory"] is None and never_stocked:
+                continue
             inventory = item.get("inventory") if isinstance(item, dict) else None
             if not isinstance(inventory, dict) or not isinstance(inventory.get("inventoryLevels"), list):
                 raise SourcePayloadError("Invalid Skagen Clothing variant inventory")
@@ -301,6 +311,33 @@ class SkagenClothingScraper:
             if set(by_variant.get(variant_id, {})) != set(TRACKED_STORES):
                 raise SourcePayloadError(f"Incomplete Skagen Clothing shop inventory for variant {variant_id}")
         return {"stores": stores}, by_variant, raw
+
+    @staticmethod
+    def _never_stocked_variants(inventories: list[Any], variants: list[dict[str, Any]]) -> list[str]:
+        """Variant ids whose inventory entry is `null` because no location stocks them.
+
+        Verified November 2026 (Hørshorts Mokka): the list follows Shopify's
+        variant order and has `{"inventory": null}` for sizes that no
+        location has ever held. A null entry is only accepted when the list
+        is the same length as the variants, every other entry names the
+        variant in its own position, and the null variant is sold out online.
+        Anything else is returned empty so the caller rejects the payload.
+        """
+        nulls = [index for index, item in enumerate(inventories)
+                 if isinstance(item, dict) and "inventory" in item and item["inventory"] is None]
+        if not nulls or len(inventories) != len(variants):
+            return []
+        for index, (item, variant) in enumerate(zip(inventories, variants)):
+            if index in nulls:
+                if variant.get("available") is not False:
+                    return []
+                continue
+            inventory = item.get("inventory") if isinstance(item, dict) else None
+            if not isinstance(inventory, dict):
+                return []
+            if str(inventory.get("variant_id") or "").rsplit("/", 1)[-1] != str(variant.get("id")):
+                return []
+        return [str(variants[index]["id"]) for index in nulls]
 
     @staticmethod
     def _store_slug(location: dict[str, Any]) -> str | None:

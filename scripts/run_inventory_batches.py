@@ -113,6 +113,7 @@ class BatchInventoryClient(refresh.SupabaseInventoryClient):
                 f'{spec.key} id={row_id} is missing or newer than the journal; refusing stale replay')
 
 
+MAX_ROW_ATTEMPTS = 3
 MISS_COUNTER_COLUMNS = {'consecutive_source_misses', 'status_checked_at', 'updated_at'}
 COUNTERS = ('pages_processed', 'updated_products', 'unavailable_products',
             'history_observations', 'failed_products', 'skipped_products')
@@ -148,6 +149,25 @@ def commit(database, path, state):
     job = next_state['jobs'][store].pop(0)
     completed = special.completed_ids(store, journal['patches'])
     remaining = [row for row in job['rows'] if row['id'] not in completed]
+    # A row the source keeps rejecting (a removed page, a payload our parser
+    # refuses) is retried a bounded number of times per cycle; the next cycle
+    # starts it afresh. Whole-adapter failures and rate limits do not count:
+    # those are about the source, not the row.
+    if remaining and not journal.get('adapter_failed'):
+        attempts = next_state.setdefault('row_attempts', {})
+        retained, given_up = [], []
+        for row in remaining:
+            key = f"{store}:{row['id']}"
+            attempts[key] = attempts.get(key, 0) + 1
+            if attempts[key] < MAX_ROW_ATTEMPTS:
+                retained.append(row)
+            else:
+                given_up.append(row['id'])
+                next_state.setdefault('given_up', []).append(key)
+        if given_up:
+            LOG.warning('%s rows %s failed %s times; not retried again this cycle',
+                        store, given_up, MAX_ROW_ATTEMPTS)
+        remaining = retained
     if remaining:
         job.update(rows=remaining, retry_at=max(job['retry_at'], time.time() + state['retry_seconds']),
                    error=journal['error'])
@@ -285,6 +305,7 @@ def process_cycle(database, path, state, args, max_batches):
                   'history_observations': len(staged.history), 'failed_products': stats.failed,
                   'skipped_products': stats.skipped, 'write_failed': False}
         state['journal'] = {'store': store, 'started_at': started, 'result': result,
+                            'adapter_failed': error is not None,
                             'patches': staged.patches, 'history': staged.history,
                             'error': error or ('Rows were not committed; see batch logs' if incomplete else None)}
         save(path, state)

@@ -953,6 +953,15 @@ Never translate such a response into zero stock or "unavailable". The daily
 refresh counts the row as failed and keeps the saved observation. Shared
 checks live in `scrapers/inventory.py`; reuse them for new stores.
 
+The daily batch runner retries a failed row at most `MAX_ROW_ATTEMPTS` (3)
+times per cycle, an hour apart; then it is dropped until the next cycle so
+the cycle can finish. Adapter-wide exceptions and rate limits do not use up a
+row's attempts. `failed_products` still counts attempts, not distinct rows.
+
+Weekday keeps the saved price while a Danish voucher is inside its published
+window (the API keeps sending it after `voucherStop`), but a complete stock
+observation is still saved.
+
 Know each source's real "nothing in stock" shape before adding a check:
 LAKOR renders an empty `.product-availability` for sizes no shop holds, and
 Rømerhus omits Gammeltorv (never Aarhus) for sizes Gammeltorv never stocked.
