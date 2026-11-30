@@ -962,6 +962,12 @@ Weekday keeps the saved price while a Danish voucher is inside its published
 window (the API keeps sending it after `voucherStop`), but a complete stock
 observation is still saved.
 
+Weekday renames product slugs (they may contain underscores and need not end
+in the article number). There is no lookup by SKU, so the weekly Weekday
+catalog batch moves a known row's `canonical_url` when its SKU is listed under
+a new URL, and leaves the stale URL out of the manifest. Until then the daily
+refresh gets 404 on that row and gives up after the retry cap.
+
 Know each source's real "nothing in stock" shape before adding a check:
 LAKOR renders an empty `.product-availability` for sizes no shop holds, and
 Rømerhus omits Gammeltorv (never Aarhus) for sizes Gammeltorv never stocked.

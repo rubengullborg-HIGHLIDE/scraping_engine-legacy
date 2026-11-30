@@ -66,9 +66,22 @@ def discover(store, rows):
         urls.update(canonical_url(v) for p in products for v in p.get('colorVariants', []))
         if not urls:
             raise ValueError('Empty Weekday discovery')
-        return sorted(urls | known)
+        return sorted(urls | (known - moved_weekday_urls(products, rows, canonical_url)))
     finally:
         client.close()
+
+
+def moved_weekday_urls(products, rows, canonical_url):
+    """Saved URLs whose SKU the listing now publishes under another URL.
+
+    Weekday renames slugs (verified November 2026: SKU 1222604002 moved from
+    `...-grey-melange-002` to `...-dark_-brown`, and the old URL returns 404).
+    Leaving the old URL out of the manifest stops the sweep from re-failing
+    on it; the new URL is in the manifest and `prepare` moves the row there.
+    """
+    current = {product['sku']: canonical_url(product) for product in products if product.get('sku')}
+    return {row['canonical_url'] for row in rows
+            if row['source_color_id'] in current and row['canonical_url'] != current[row['source_color_id']]}
 
 
 def prepare(store, urls, rows):
@@ -78,6 +91,7 @@ def prepare(store, urls, rows):
     known = {row['canonical_url'] for row in rows}
     new_urls = set(urls) - known
     new_rows = []
+    moves = []
     failed = []
     if store == 'kaufmann':
         # The selected rows include sold-out and unpublished colours, so the
@@ -118,11 +132,17 @@ def prepare(store, urls, rows):
         failed.extend(['weekday-sweep-row'] * (stats.failed + stats.skipped))
         from scrapers.full_import.weekday import Client, in_scope, catalog_row
         from scripts.weekday_database import database_row, exclusion_reasons
+        by_key = {(row['source_parent_id'], row['source_color_id']): row for row in rows}
         client = Client(delay=3)
         try:
             for url in sorted(new_urls):
                 try:
                     product = client.fetch_detail(url)
+                    existing = by_key.get((product['productSku'], product['sku']))
+                    if existing and existing['canonical_url'] != url:
+                        # A known colour under a renamed slug: keep the row, move its URL.
+                        moves.append({'id': existing['id'], 'previous_url': existing['canonical_url'],
+                                      'canonical_url': url})
                     if not in_scope(product):
                         continue
                     inventory = client.fetch_inventory(product)
@@ -151,7 +171,7 @@ def prepare(store, urls, rows):
     # Linked source URLs can resolve to the same colour.
     unique = {(row['source_parent_id'], row['source_color_id']): row for row in new_rows}
     return dict(patches=staged.patches, history=staged.history, new_rows=list(unique.values()),
-                failed=len(failed), done=False)
+                moves=moves, failed=len(failed), done=False)
 
 
 def apply(database, store, plan):
@@ -161,6 +181,17 @@ def apply(database, store, plan):
     for entry in plan['history']:
         database.queue_history_observation(entry)
     database.flush_history()
+    for move in plan.get('moves', []):
+        # Only move a row still at its old URL, so a journal replay is a no-op.
+        # updated_at is left alone: it guards in-flight inventory journals.
+        response = database.session.patch(
+            database._table_url(spec.table),
+            params={'id': f"eq.{move['id']}", 'canonical_url': f"eq.{move['previous_url']}", 'select': 'id'},
+            headers={'Prefer': 'return=representation'}, json={'canonical_url': move['canonical_url']},
+            timeout=database.timeout_seconds)
+        response.raise_for_status()
+        if response.json():
+            LOG.info('%s row %s moved from %s to %s', store, move['id'], move['previous_url'], move['canonical_url'])
     current = special.read_rows(database, store, include_unavailable=True)
     by_key = {(row['source_parent_id'], row['source_color_id']): row for row in current}
     for row in plan['new_rows']:

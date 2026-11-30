@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 
 from scrapers.full_import.skagen_clothing import SkagenClothingScraper
 from scrapers.full_import.stoy import StoyScraper
-from scrapers.full_import.weekday import canonical_url, catalog_row, voucher_active, voucher_time
+from scrapers.full_import.weekday import (
+    ObservationError, canonical_url, catalog_row, slug_from_url, voucher_active, voucher_time,
+)
 from scrapers.source_http import SourcePayloadError
 from scripts import refresh_store_inventory as refresh
 from scripts import refresh_weekday_database as daily
@@ -41,6 +43,16 @@ class WeekdayVoucherTests(unittest.TestCase):
         self.assertFalse(voucher_active({**BLACK_FRIDAY, 'voucherPercentage': None}, utc(2026, 11, 28)))
         # Unreadable dates never let an unverified voucher price through.
         self.assertTrue(voucher_active({**BLACK_FRIDAY, 'voucherStop': 'soon'}, utc(2026, 12, 30)))
+
+
+class WeekdaySlugTests(unittest.TestCase):
+    def test_underscore_slugs_are_accepted_and_unsafe_ones_rejected(self):
+        base = 'https://www.weekday.com/en-dk/p/men/basics/hoodies/'
+        self.assertEqual(slug_from_url(base + 'simon-scuba-zip-hoodie-dark_-brown'),
+                         'simon-scuba-zip-hoodie-dark_-brown')
+        for slug in ('Simon-hoodie', 'hoodie%2Fother', 'hoodie.json', 'hoodie+brown'):
+            with self.subTest(slug=slug), self.assertRaises(ObservationError):
+                slug_from_url(base + slug)
 
 
 class WeekdayKeptPriceTests(unittest.TestCase):
@@ -179,3 +191,44 @@ class SkagenNeverStockedTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WeekdayMovedUrlTests(unittest.TestCase):
+    OLD = 'https://www.weekday.com/en-dk/p/men/hoodies/oversized/simon-scuba-zip-hoodie-grey-melange-002/'
+    NEW = 'https://www.weekday.com/en-dk/p/men/basics/hoodies/simon-scuba-zip-hoodie-dark_-brown/'
+
+    def setUp(self):
+        self.row = {'id': 7, 'source_parent_id': '1222604', 'source_color_id': '1222604002',
+                    'canonical_url': self.OLD}
+
+    def test_manifest_drops_a_saved_url_whose_sku_moved(self):
+        from scripts.run_special_catalog_batch import moved_weekday_urls
+        products = [{'sku': '1222604002', 'url': '/en-dk/p/men/basics/hoodies/simon-scuba-zip-hoodie-dark_-brown'}]
+        unchanged = {**self.row, 'id': 8, 'source_color_id': '9', 'canonical_url': 'https://x/other/'}
+        self.assertEqual(moved_weekday_urls(products, [self.row, unchanged], canonical_url), {self.OLD})
+        self.assertEqual(moved_weekday_urls([{'sku': '1222604002', 'url': self.OLD}], [self.row], canonical_url), set())
+
+    def test_prepare_moves_a_known_colour_even_when_not_importable(self):
+        from scripts import run_special_catalog_batch as batch
+        from scripts import special_store_batches as special
+        client = Mock()
+        client.fetch_detail.return_value = {'sku': '1222604002', 'productSku': '1222604', 'categoryNames': []}
+        with patch.object(special, 'run', return_value=refresh.RefreshStats()), \
+             patch('scrapers.full_import.weekday.Client', return_value=client):
+            plan = batch.prepare('weekday', [self.NEW], [self.row])
+        self.assertEqual(plan['moves'], [{'id': 7, 'previous_url': self.OLD, 'canonical_url': self.NEW}])
+        self.assertEqual((plan['new_rows'], plan['failed']), ([], 0))
+
+    def test_apply_moves_only_a_row_still_at_its_old_url(self):
+        from scripts import run_special_catalog_batch as batch
+        from scripts import special_store_batches as special
+        database = Mock(timeout_seconds=5)
+        database._table_url.return_value = 'https://db/weekday_products'
+        database.session.patch.return_value.json.return_value = [{'id': 7}]
+        plan = {'patches': [], 'history': [], 'new_rows': [],
+                'moves': [{'id': 7, 'previous_url': self.OLD, 'canonical_url': self.NEW}]}
+        with patch.object(special, 'read_rows', return_value=[]):
+            batch.apply(database, 'weekday', plan)
+        kwargs = database.session.patch.call_args.kwargs
+        self.assertEqual(kwargs['params']['canonical_url'], 'eq.' + self.OLD)
+        self.assertEqual(kwargs['json'], {'canonical_url': self.NEW})
