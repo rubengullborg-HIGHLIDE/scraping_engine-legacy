@@ -72,14 +72,25 @@ def refresh_store(database, args, *, existing_rows=None, stop_on_block=False):
     for existing, current, result in zip(rows, updated, results):
         fields = set(result['applied_fields']) & (PRICE_FIELDS | INVENTORY_FIELDS)
         patch = {field: current[field] for field in fields}
-        if result['status'] != 'success' or guards:
+        price_only_errors = bool(result['errors']) and all(
+            error.startswith('price: ') for error in result['errors'])
+        # A rejected price (an active voucher, say) keeps the saved price, but a
+        # complete stock observation is still valid and must not be discarded.
+        stock_with_kept_price = (result['status'] == 'partial' and price_only_errors
+                                 and not result['warnings'] and 'inventory_observed_at' in patch
+                                 and 'price_observed_at' not in patch)
+        if (result['status'] != 'success' and not stock_with_kept_price) or guards:
             stats.failed += 1
             LOG.warning('Weekday %s: %s', existing['source_color_id'],
                         '; '.join(result['warnings'] + result['errors'] + guards))
             continue
+        if stock_with_kept_price:
+            LOG.info('Weekday %s: stock saved, price kept: %s',
+                     existing['source_color_id'], '; '.join(result['errors']))
         if not patch:
             continue
-        checked = min(patch.pop('price_observed_at'), patch.pop('inventory_observed_at'))
+        checked = min(patch.pop(field) for field in ('price_observed_at', 'inventory_observed_at')
+                      if field in patch)
         patch.update(inventory_checked_at=checked, updated_at=checked, scraped_at=checked)
         if not args.dry_run:
             database.patch_row(SPEC, existing['id'], patch)

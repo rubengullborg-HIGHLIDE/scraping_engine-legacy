@@ -1,4 +1,5 @@
 import copy
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -86,8 +87,11 @@ class WeekdayApiTests(unittest.TestCase):
             price_fields(self.product)
         self.product['pricing']['price'] = '449.00 DKK'
         self.product['voucher']['voucherPercentage'] = 20
+        # The fixture's window is 31 July to 3 August 2026.
+        during = datetime(2026, 8, 1, 12, tzinfo=timezone.utc)
         with self.assertRaises(ObservationError):
-            price_fields(self.product)
+            price_fields(self.product, at=during)
+        self.assertEqual(price_fields(self.product, at=datetime(2026, 8, 4, tzinfo=timezone.utc))['current_price'], 449)
 
     def test_sale_price_and_previous_price(self):
         self.product['pricing'].update(priceAsNumber=300, price='300.00 DKK')

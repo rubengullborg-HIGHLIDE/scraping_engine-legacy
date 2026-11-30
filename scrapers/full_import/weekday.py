@@ -1,7 +1,7 @@
 """Public Weekday catalog/price and physical inventory parsing; no database writes."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import re
@@ -86,15 +86,59 @@ def money(value):
         raise ObservationError('Invalid price') from exc
 
 
-def price_fields(product):
+VOUCHER_TIME = re.compile(
+    r'\s*(\d{1,2}) ([A-Za-z]+) (\d{4}) (\d{1,2}):(\d{2}) (AM|PM) GMT([+-]\d{2})(\d{2})\s*')
+MONTHS = {name: number for number, name in enumerate(
+    ('january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+     'september', 'october', 'november', 'december'), 1)}
+
+
+def voucher_time(text):
+    """Parse Weekday's '26 November 2026 00:01 AM GMT+0100'; None if unrecognised.
+
+    Weekday writes midnight as both '00:01 AM' and '12:01 AM', so the hour is
+    read as a 12-hour clock where 0 and 12 are the same hour.
+    """
+    match = VOUCHER_TIME.fullmatch(text or '')
+    month = MONTHS.get(match[2].lower()) if match else None
+    if not month or not 0 <= int(match[4]) <= 12:
+        return None
+    hour = int(match[4]) % 12 + (12 if match[6] == 'PM' else 0)
+    sign = 1 if match[7][0] == '+' else -1
+    offset = timezone(sign * timedelta(hours=int(match[7][1:]), minutes=int(match[8])))
+    try:
+        return datetime(int(match[3]), month, int(match[1]), hour, int(match[5]), tzinfo=offset)
+    except ValueError:
+        return None
+
+
+def voucher_active(voucher, at=None):
+    """A positive Danish voucher counts until its published window has ended.
+
+    The API keeps returning an expired campaign after its stop time, so only
+    a window that has verifiably not started or has ended is ignored. Missing
+    or unreadable dates stay active: the price is then preserved, not guessed.
+    """
+    percentage = (voucher or {}).get('voucherPercentage')
+    if percentage is None or str(percentage) in ('', '0', '0.0'):
+        return False
+    markets = voucher.get('voucherEligibleMarkets')
+    if isinstance(markets, list) and markets and 'dk' not in markets:
+        return False
+    start, stop = voucher_time(voucher.get('voucherStart')), voucher_time(voucher.get('voucherStop'))
+    if start is None or stop is None:
+        return True
+    at = at or datetime.now(timezone.utc)
+    return start <= at < stop
+
+
+def price_fields(product, at=None):
     pricing = product['pricing']
     current = money(pricing['priceAsNumber'])
     displayed = re.fullmatch(r'\s*([0-9]+(?:\.[0-9]{1,2})?)\s+DKK\s*', pricing['price'])
     require(displayed and Decimal(displayed[1]) == current, 'Price text/numeric/currency mismatch')
     previous = money(pricing['priceBeforeDiscountAsNumber'])
-    voucher = product.get('voucher') or {}
-    percentage = voucher.get('voucherPercentage')
-    require(percentage is None or str(percentage) in ('', '0', '0.0'),
+    require(not voucher_active(product.get('voucher'), at),
             'Voucher-adjusted price requires validation; preserve previous price')
     return {'current_price': float(current),
             'list_price': float(previous) if previous > current else None, 'currency': 'DKK'}
