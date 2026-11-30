@@ -39,7 +39,9 @@ def slug_from_url(url):
             and u.path.startswith('/en-dk/p/') and not u.query and not u.fragment,
             'Expected a Danish Weekday product URL without query or fragment')
     slug = u.path.rstrip('/').split('/')[-1]
-    require(bool(re.fullmatch(r'[a-z0-9-]+', slug)), 'Invalid product slug')
+    # Weekday slugs can contain underscores, e.g. 'simon-scuba-zip-hoodie-dark_-brown'
+    # (verified 30 November 2026: the detail API resolves them to the right SKU).
+    require(bool(re.fullmatch(r'[a-z0-9_-]+', slug)), 'Invalid product slug')
     return slug
 
 
